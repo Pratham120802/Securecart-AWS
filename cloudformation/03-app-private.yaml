@@ -32,7 +32,7 @@ Parameters:
     Default: admin
   DBPassword:
     Type: String
-    Default: Password123!
+    Default: ********
     NoEcho: true
   KeyName:
     Type: AWS::EC2::KeyPair::KeyName

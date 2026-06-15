@@ -41,7 +41,7 @@ Parameters:
 
   DBPassword:
     Type: String
-    Default: Password123!
+    Default: ********
     NoEcho: true
     Description: Master password for the RDS MySQL database (weak default).
 
