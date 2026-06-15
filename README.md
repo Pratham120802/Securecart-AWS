@@ -1,13 +1,16 @@
-# SecureCart — AWS Secure Architecture (CloudFormation)
+# SecureCart
 
-SecureCart is a hands-on AWS security project that takes a deliberately
-**insecure** e-commerce baseline and hardens it, step by step, into a
-production-style secure architecture using **Infrastructure as Code**
-(AWS CloudFormation).
+A little AWS project I built to learn how to actually secure a web app properly
+instead of just throwing it on a server and hoping for the best.
 
-The app itself is a small PHP storefront backed by a MySQL database. The
-focus of the project is the **architecture and security posture**, not the
-application code.
+The idea is simple: start with a deliberately broken, insecure setup (a web app
++ database wide open to the internet), then fix it piece by piece until it's
+something I'd be comfortable running for real. It's all CloudFormation so I can
+tear it down and spin it back up whenever.
+
+The app itself isn't the point - it's just a tiny PHP storefront that lists a
+few products from a MySQL database. The real point is the networking and
+security around it.
 
 ## Architecture
 
@@ -26,68 +29,54 @@ application code.
                           └──────────────────────────────────────────────────────┘
 ```
 
-- **WAF** filters web attacks before traffic reaches the load balancer.
-- **ALB** (public) is the only internet-facing entry point to the app.
-- **EC2** (private) runs the web app; reachable only via the ALB and Bastion.
-- **RDS** (private) is the database; reachable only from the web server.
-- **Bastion Host** provides secure SSH access into the private EC2.
-- **NAT Gateway** gives the private tier outbound internet for updates.
-- **S3** stores assets with public access blocked and TLS-only access.
+The way I think about it: WAF screens the traffic, the ALB is the only thing
+facing the internet, and everything that matters (the app and the database)
+hides in private subnets where nobody can poke at it directly. The bastion is
+how I get in to admin the box, and the NAT lets the private stuff grab updates
+without being exposed.
 
-## Build steps (each is a CloudFormation stack)
+## How I built it (step by step)
 
-| Step | Stack | Template | What it does |
-|------|-------|----------|--------------|
-| 1 | `securecart-baseline` | `01-vulnerable-baseline.yaml` | Intentionally insecure baseline (public EC2 + public RDS) |
-| 2 | `securecart-network` | `02-custom-vpc.yaml` | Custom VPC: public/private subnets, IGW, NAT, routing |
-| 3 | `securecart-app` | `03-app-private.yaml` | Private EC2 + RDS, internet-facing ALB, Bastion Host |
-| 4 | `securecart-data` | `04-data-security.yaml` | Secure S3 bucket + least-privilege IAM; RDS hardening |
-| 5 | `securecart-waf` | `05-waf.yaml` | AWS WAF (Common, Known Bad Inputs, SQLi, rate limit) |
+I split it into 5 CloudFormation stacks so each piece could be deployed and
+understood on its own:
 
-> Step 1 is a deliberately vulnerable "before" snapshot used to demonstrate
-> the hardening in steps 2–5. It is **not** meant to be left running.
+1. **Baseline** (`01-vulnerable-baseline.yaml`) - the intentionally broken
+   version. Public EC2, public RDS, security groups open to the whole internet,
+   weak password, no encryption. This is the "before" picture.
+2. **Custom VPC** (`02-custom-vpc.yaml`) - proper network foundation. Two public
+   and two private subnets across two AZs, internet gateway, NAT gateway, route
+   tables.
+3. **Private migration** (`03-app-private.yaml`) - moved the EC2 and RDS into the
+   private subnets, put an ALB out front, and added a bastion host for SSH.
+4. **Data security** (`04-data-security.yaml`) - a locked-down S3 bucket and a
+   least-privilege IAM role, plus RDS hardening (backups, encryption, IAM auth).
+5. **WAF** (`05-waf.yaml`) - AWS WAF on the ALB with managed rules for SQLi, XSS,
+   known bad inputs, and a rate limit.
 
-### Step 1 baseline — intentional vulnerabilities
+Steps 2-5 are basically me undoing every bad decision from step 1.
 
-The baseline is insecure **by design** so the later steps have something to
-fix. It deliberately includes:
+## Running it yourself
 
-1. App and database both in **public subnets**.
-2. EC2 security group open to the world — **SSH (22) and HTTP (80)** from `0.0.0.0/0`.
-3. RDS security group open to the world — **MySQL (3306)** from `0.0.0.0/0`.
-4. RDS **publicly accessible** from the internet.
-5. **Weak/default credentials** (`admin` / masked placeholder).
-6. **Hardcoded DB credentials** in the app source (`db.php`).
-7. **No encryption** — unencrypted RDS storage, HTTP-only site (no TLS).
-8. **No WAF, no Bastion, no NAT Gateway** — none of the protective controls.
-
-## Prerequisites
-
-- An AWS account and the AWS CLI configured (`aws configure`)
-- Region: `us-east-1` (templates default to this)
-- An EC2 key pair (the app stack defaults to one named `securecart-key`)
-
-Create the key pair if you don't have one:
+You'll need the AWS CLI set up and a key pair. Everything defaults to
+`us-east-1`. If you don't have a key pair yet:
 
 ```cmd
 aws ec2 create-key-pair --key-name securecart-key --region us-east-1 ^
   --query "KeyMaterial" --output text > securecart-key.pem
 ```
 
-> `*.pem` files are gitignored — never commit your private key.
+Heads up - the `.pem` is gitignored, don't commit your private key.
 
-## Deploy
-
-Deploy in order (later stacks import values from earlier ones):
+Deploy order matters because the later stacks import values from the earlier
+ones:
 
 ```cmd
 cd cloudformation
-deploy-vpc.bat        REM step 2 - network foundation
-deploy-app.bat        REM step 3 - app in private tier + ALB + Bastion
-deploy-baseline.bat   REM step 1 - optional "before" snapshot
+deploy-vpc.bat
+deploy-app.bat
 ```
 
-Then deploy the data-security (step 4) and WAF (step 5) stacks:
+Then the data + WAF stacks:
 
 ```cmd
 aws cloudformation deploy --stack-name securecart-data ^
@@ -95,30 +84,27 @@ aws cloudformation deploy --stack-name securecart-data ^
 deploy-waf.bat
 ```
 
-> You must supply a `DBPassword` parameter at deploy time — the templates ship
-> with a masked placeholder default and no real credentials.
+You have to pass your own `DBPassword` at deploy time - the templates ship with
+a masked placeholder, no real credentials in here.
 
-## Access
-
-After the app stack deploys, get the live URL:
+Once the app stack is up, grab the URL and open it in a browser:
 
 ```cmd
 aws cloudformation describe-stacks --stack-name securecart-app ^
   --region us-east-1 --query "Stacks[0].Outputs" --output table
 ```
 
-Open the `WebsiteURL` (the ALB DNS name) in a browser.
-
-SSH to the private web server via the Bastion:
+To SSH into the private web server, hop through the bastion:
 
 ```cmd
-ssh -A -i securecart-key.pem ec2-user@<bastion-public-ip>
+ssh -A -i securecart-key.pem ec2-user@<bastion-ip>
 ssh ec2-user@<web-server-private-ip>
 ```
 
-## Tear down
+## Tearing it down
 
-Delete in reverse order (WAF and app export/import values):
+Delete in reverse order (the WAF and app stacks export/import values, so order
+matters):
 
 ```cmd
 aws cloudformation delete-stack --stack-name securecart-waf --region us-east-1
@@ -128,24 +114,14 @@ aws cloudformation delete-stack --stack-name securecart-network --region us-east
 aws cloudformation delete-stack --stack-name securecart-baseline --region us-east-1
 ```
 
-## Cost note
+## A note on cost
 
-The main ongoing costs are the **NAT Gateway** (~$32/mo), **ALB** (~$16/mo),
-**RDS** instances, and **WAF** (~$9/mo). Tear down the stacks when you're not
-actively using them to avoid charges.
+This isn't free to leave running. The NAT gateway is the big one (~$32/mo),
+then the ALB (~$16/mo), the RDS instances, and WAF (~$9/mo). I tear everything
+down when I'm not actively using it. Don't forget the baseline stack if you
+deployed it.
 
-## Security highlights
+## Heads up
 
-- App and database isolated in **private subnets** (no public IPs)
-- Least-privilege **security groups** (source = other SGs, not `0.0.0.0/0`)
-- RDS **not publicly accessible**, **encrypted at rest**, automated backups,
-  IAM authentication, CloudWatch log exports
-- S3 with **all public access blocked**, default encryption, versioning, and
-  an **HTTPS-only** bucket policy
-- **WAF** protecting against XSS, SQL injection, known bad inputs, and floods
-- SSH access only through a **Bastion Host**
-
----
-
-*This project is for educational purposes. Step 1 is intentionally insecure;
-do not expose it longer than needed.*
+The baseline (step 1) is insecure on purpose. It's there to show what *not* to
+do and to compare against. Don't leave it exposed any longer than you need to.
