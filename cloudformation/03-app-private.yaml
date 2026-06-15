@@ -1,0 +1,357 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  SecureCart - Step 3: Migrate the application into the private tier.
+  Web server (EC2) and database (RDS MySQL) move into PRIVATE subnets,
+  fronted by an internet-facing ALB in the PUBLIC subnets, with a Bastion
+  Host for secure SSH into the private EC2. Network IDs are imported from
+  the securecart-network stack. Reuses the existing NAT Gateway (no second
+  NAT) to keep cost minimal.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: securecart
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues: [production, staging, dev]
+  NetworkStackName:
+    Type: String
+    Default: securecart-network
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  BastionInstanceType:
+    Type: String
+    Default: t3.micro
+  DBInstanceClass:
+    Type: String
+    Default: db.t3.micro
+  DBUsername:
+    Type: String
+    Default: admin
+  DBPassword:
+    Type: String
+    Default: Password123!
+    NoEcho: true
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: securecart-key
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2
+
+Resources:
+
+  # ===== SECURITY GROUPS ===================================================
+  # ALB: the only resource open to the internet (HTTP 80).
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: 'ALB - HTTP from the internet'
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VPCId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: 'HTTP from the internet to the ALB'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-alb-sg-${Environment}'
+
+  # Bastion: SSH entry point from the internet.
+  BastionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: 'Bastion - SSH from the internet'
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VPCId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: 'SSH to the bastion (restrict to your IP in production)'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-bastion-sg-${Environment}'
+
+  # Web server: HTTP only from the ALB, SSH only from the Bastion.
+  WebServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: 'Web server - HTTP from ALB, SSH from Bastion only'
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VPCId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+          Description: 'HTTP from the ALB only'
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          SourceSecurityGroupId: !Ref BastionSecurityGroup
+          Description: 'SSH from the Bastion only'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-web-sg-${Environment}'
+
+  # Database: MySQL only from the web server.
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: 'RDS - MySQL from the web server only'
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VPCId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref WebServerSecurityGroup
+          Description: 'MySQL from the web server only'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-db-sg-${Environment}'
+
+  # ===== DATABASE (RDS) - private subnets, not publicly accessible ========
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: 'SecureCart DB subnet group (private subnets)'
+      SubnetIds:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSubnet1'
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSubnet2'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-db-subnet-group-${Environment}'
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-db-${Environment}-private'
+      DBName: securecart
+      Engine: mysql
+      EngineVersion: '8.0'
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: '20'
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DBSecurityGroup
+      PubliclyAccessible: false
+      StorageEncrypted: true
+      BackupRetentionPeriod: 7
+      EnableIAMDatabaseAuthentication: true
+      EnableCloudwatchLogsExports:
+        - error
+        - slowquery
+      MultiAZ: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-db-${Environment}'
+
+  # ===== WEB SERVER (EC2) - private subnet, no public IP ==================
+  WebServerInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: Database
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      IamInstanceProfile:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-WebInstanceProfile'
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSubnet1'
+      SecurityGroupIds:
+        - !Ref WebServerSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-web-${Environment}'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          amazon-linux-extras install -y php7.4
+          yum install -y httpd php-mysqlnd
+          systemctl enable httpd php-fpm
+          systemctl start php-fpm
+          systemctl start httpd
+
+          DB_HOST="${Database.Endpoint.Address}"
+          DB_USER="${DBUsername}"
+          DB_PASS="${DBPassword}"
+          DB_NAME="securecart"
+
+          cat > /var/www/html/db.php <<PHPEOF
+          <?php
+          \$DB_HOST = "$DB_HOST";
+          \$DB_USER = "$DB_USER";
+          \$DB_PASS = "$DB_PASS";
+          \$DB_NAME = "$DB_NAME";
+          PHPEOF
+
+          cat > /var/www/html/index.php <<'PHPEOF'
+          <?php
+          require __DIR__ . '/db.php';
+          $conn = @mysqli_connect($DB_HOST, $DB_USER, $DB_PASS, $DB_NAME);
+          $dbstatus = "DISCONNECTED";
+          $products = [];
+          if ($conn) {
+            $dbstatus = "CONNECTED";
+            mysqli_query($conn, "CREATE TABLE IF NOT EXISTS products (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100), price DECIMAL(10,2))");
+            $res = mysqli_query($conn, "SELECT COUNT(*) AS c FROM products");
+            $row = mysqli_fetch_assoc($res);
+            if ($row['c'] == 0) {
+              mysqli_query($conn, "INSERT INTO products (name, price) VALUES ('Wireless Mouse', 24.99), ('Mechanical Keyboard', 89.99), ('USB-C Hub', 39.99), ('1080p Webcam', 59.99), ('Noise-Cancelling Headphones', 149.99)");
+            }
+            $res = mysqli_query($conn, "SELECT name, price FROM products ORDER BY id");
+            while ($p = mysqli_fetch_assoc($res)) { $products[] = $p; }
+          }
+          ?>
+          <!DOCTYPE html>
+          <html>
+          <head>
+            <title>SecureCart</title>
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <style>
+              body { font-family: Arial, sans-serif; margin: 0; background: #f4f6f8; color: #222; }
+              header { background: #ff9900; color: #fff; padding: 20px 40px; }
+              header h1 { margin: 0; }
+              .status { padding: 10px 40px; font-weight: bold; }
+              .connected { color: #2e7d32; }
+              .disconnected { color: #c62828; }
+              .grid { display: flex; flex-wrap: wrap; gap: 20px; padding: 30px 40px; }
+              .card { background: #fff; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,.1); width: 220px; padding: 20px; }
+              .card h3 { margin: 0 0 10px; font-size: 16px; }
+              .price { color: #b12704; font-size: 20px; font-weight: bold; }
+              .buy { margin-top: 12px; background: #ff9900; border: none; color: #fff; padding: 8px 14px; border-radius: 4px; cursor: pointer; width: 100%; }
+              footer { padding: 20px 40px; color: #888; font-size: 12px; }
+            </style>
+          </head>
+          <body>
+            <header><h1>SecureCart</h1><div>Your one-stop tech shop</div></header>
+            <div class="status">
+              Database:
+              <?php if ($dbstatus === "CONNECTED"): ?>
+                <span class="connected">CONNECTED</span>
+              <?php else: ?>
+                <span class="disconnected">DISCONNECTED</span>
+              <?php endif; ?>
+            </div>
+            <div class="grid">
+              <?php foreach ($products as $p): ?>
+                <div class="card">
+                  <h3><?php echo htmlspecialchars($p['name']); ?></h3>
+                  <div class="price">$<?php echo htmlspecialchars($p['price']); ?></div>
+                  <button class="buy">Add to Cart</button>
+                </div>
+              <?php endforeach; ?>
+              <?php if (empty($products)): ?>
+                <p>No products available (database not reachable yet).</p>
+              <?php endif; ?>
+            </div>
+            <footer>SecureCart &middot; private EC2 + private RDS &middot; served via ALB</footer>
+          </body>
+          </html>
+          PHPEOF
+
+          echo "healthy" > /var/www/html/health.html
+          systemctl restart php-fpm
+          systemctl restart httpd
+
+  # ===== BASTION HOST - public subnet, SSH jump box =======================
+  BastionHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref BastionInstanceType
+      KeyName: !Ref KeyName
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PublicSubnet1'
+      SecurityGroupIds:
+        - !Ref BastionSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-bastion-${Environment}'
+
+  # ===== APPLICATION LOAD BALANCER ========================================
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${ProjectName}-alb-${Environment}'
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Subnets:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PublicSubnet1'
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PublicSubnet2'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-alb-${Environment}'
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-tg-${Environment}'
+      Port: 80
+      Protocol: HTTP
+      TargetType: instance
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VPCId'
+      HealthCheckPath: /health.html
+      HealthCheckProtocol: HTTP
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: '200'
+      Targets:
+        - Id: !Ref WebServerInstance
+          Port: 80
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+# ---------------------------------------------------------------------------
+# OUTPUTS
+# ---------------------------------------------------------------------------
+Outputs:
+  WebsiteURL:
+    Description: Public URL of SecureCart (via the ALB)
+    Value: !Sub 'http://${LoadBalancer.DNSName}'
+
+  ALBDNSName:
+    Description: ALB DNS name
+    Value: !GetAtt LoadBalancer.DNSName
+
+  ALBArn:
+    Description: ALB ARN (for WAF association)
+    Value: !Ref LoadBalancer
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ALBArn'
+
+  BastionPublicIP:
+    Description: Public IP of the Bastion Host (SSH entry point)
+    Value: !GetAtt BastionHost.PublicIp
+
+  WebServerPrivateIP:
+    Description: Private IP of the web server (reach via Bastion)
+    Value: !GetAtt WebServerInstance.PrivateIp
+
+  DatabaseEndpoint:
+    Description: RDS endpoint (private, not publicly accessible)
+    Value: !GetAtt Database.Endpoint.Address

@@ -1,0 +1,128 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  SecureCart - Step 4: Data-tier security (S3 + IAM).
+  Creates a hardened S3 bucket for SecureCart assets (public access fully
+  blocked, default encryption, versioning, TLS-only access policy) and a
+  least-privilege IAM role / instance profile that lets the web server
+  reach the bucket via a role instead of hardcoded credentials. The RDS
+  hardening (backups, IAM auth, log exports) is applied in the app stack.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: securecart
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues: [production, staging, dev]
+
+Resources:
+
+  # ===== SECURE S3 BUCKET ==================================================
+  AssetsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !Sub '${ProjectName}-assets-${AWS::AccountId}-${AWS::Region}'
+      # Block ALL public access (account-style block at the bucket level).
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # Default server-side encryption (SSE-S3 / AES256 - no KMS cost).
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      # Keep object history; expire old versions to control cost.
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 30
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-assets-${Environment}'
+
+  # Bucket policy: deny any request that is not over HTTPS (TLS).
+  AssetsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AssetsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AssetsBucket.Arn
+              - !Sub '${AssetsBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  # ===== LEAST-PRIVILEGE IAM ROLE FOR THE WEB SERVER ======================
+  WebServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-web-role-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: assets-bucket-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListBucket
+                Effect: Allow
+                Action: 's3:ListBucket'
+                Resource: !GetAtt AssetsBucket.Arn
+              - Sid: ReadWriteObjects
+                Effect: Allow
+                Action:
+                  - 's3:GetObject'
+                  - 's3:PutObject'
+                  - 's3:DeleteObject'
+                Resource: !Sub '${AssetsBucket.Arn}/*'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-web-role-${Environment}'
+
+  WebServerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub '${ProjectName}-web-profile-${Environment}'
+      Roles:
+        - !Ref WebServerRole
+
+Outputs:
+  AssetsBucketName:
+    Description: Name of the secure S3 assets bucket
+    Value: !Ref AssetsBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AssetsBucket'
+
+  AssetsBucketArn:
+    Value: !GetAtt AssetsBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AssetsBucketArn'
+
+  WebServerInstanceProfileName:
+    Description: Instance profile to attach to the web server
+    Value: !Ref WebServerInstanceProfile
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-WebInstanceProfile'

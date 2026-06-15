@@ -1,0 +1,335 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  SecureCart - Step 1: Intentionally VULNERABLE baseline.
+  WARNING: This stack is deliberately insecure for a security-hardening
+  training exercise. It deploys an EC2 web app (SecureCart) and an RDS
+  MySQL database, both directly exposed to the internet with wide-open
+  security groups and hardcoded credentials. Do NOT use in production.
+  Subsequent steps will harden this toward the target architecture
+  (private subnets, WAF, NAT Gateway, Bastion Host).
+
+# ---------------------------------------------------------------------------
+# PARAMETERS
+# ---------------------------------------------------------------------------
+Parameters:
+  ProjectName:
+    Type: String
+    Default: securecart
+    Description: Prefix used for naming all resources.
+
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues: [production, staging, dev]
+    Description: Deployment environment name.
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    Description: EC2 instance type for the SecureCart web server.
+
+  DBInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    Description: RDS instance class.
+
+  # VULNERABILITY: Hardcoded / weak default DB credentials.
+  DBUsername:
+    Type: String
+    Default: admin
+    Description: Master username for the RDS MySQL database (weak default).
+
+  DBPassword:
+    Type: String
+    Default: Password123!
+    NoEcho: true
+    Description: Master password for the RDS MySQL database (weak default).
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2
+    Description: Latest Amazon Linux 2 AMI (resolved automatically via SSM).
+
+# ---------------------------------------------------------------------------
+# RESOURCES
+# ---------------------------------------------------------------------------
+Resources:
+
+  # ===== NETWORKING ========================================================
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-vpc-${Environment}'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-igw-${Environment}'
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # VULNERABILITY: Application and database both live in PUBLIC subnets.
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-public-subnet-1-${Environment}'
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-public-subnet-2-${Environment}'
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-public-rt-${Environment}'
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # ===== SECURITY GROUPS ===================================================
+  # VULNERABILITY: SSH (22), HTTP (80) open to the entire internet.
+  WebServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: 'INSECURE - allows SSH and HTTP from anywhere'
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: 'VULN: SSH open to the world'
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: 'HTTP open to the world'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-web-sg-${Environment}'
+
+  # VULNERABILITY: MySQL (3306) open to the entire internet.
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: 'INSECURE - allows MySQL from anywhere'
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp: 0.0.0.0/0
+          Description: 'VULN: MySQL open to the world'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-db-sg-${Environment}'
+
+  # ===== DATABASE (RDS) ====================================================
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: 'SecureCart DB subnet group (public subnets - insecure)'
+      SubnetIds:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-db-subnet-group-${Environment}'
+
+  # VULNERABILITY: RDS is PubliclyAccessible, unencrypted, weak creds.
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-db-${Environment}'
+      DBName: securecart
+      Engine: mysql
+      EngineVersion: '8.0'
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: '20'
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DBSecurityGroup
+      PubliclyAccessible: true
+      StorageEncrypted: false
+      BackupRetentionPeriod: 0
+      MultiAZ: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-db-${Environment}'
+
+  # ===== WEB SERVER (EC2) ==================================================
+  WebServerInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: Database
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref WebServerSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-web-${Environment}'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          # PHP 7.4 (mysqlnd) is required to authenticate against MySQL 8.0's
+          # default caching_sha2_password plugin. The AL2 default php (5.4)
+          # cannot, so install the modern runtime via amazon-linux-extras.
+          amazon-linux-extras install -y php7.4
+          yum install -y httpd php-mysqlnd
+          systemctl enable httpd php-fpm
+          systemctl start php-fpm
+          systemctl start httpd
+
+          DB_HOST="${Database.Endpoint.Address}"
+          DB_USER="${DBUsername}"
+          DB_PASS="${DBPassword}"
+          DB_NAME="securecart"
+
+          # VULNERABILITY: DB credentials hardcoded into the app source.
+          cat > /var/www/html/db.php <<PHPEOF
+          <?php
+          \$DB_HOST = "$DB_HOST";
+          \$DB_USER = "$DB_USER";
+          \$DB_PASS = "$DB_PASS";
+          \$DB_NAME = "$DB_NAME";
+          PHPEOF
+
+          cat > /var/www/html/index.php <<'PHPEOF'
+          <?php
+          require __DIR__ . '/db.php';
+          $conn = @mysqli_connect($DB_HOST, $DB_USER, $DB_PASS, $DB_NAME);
+          $dbstatus = "DISCONNECTED";
+          $products = [];
+          if ($conn) {
+            $dbstatus = "CONNECTED";
+            mysqli_query($conn, "CREATE TABLE IF NOT EXISTS products (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100), price DECIMAL(10,2))");
+            $res = mysqli_query($conn, "SELECT COUNT(*) AS c FROM products");
+            $row = mysqli_fetch_assoc($res);
+            if ($row['c'] == 0) {
+              mysqli_query($conn, "INSERT INTO products (name, price) VALUES ('Wireless Mouse', 24.99), ('Mechanical Keyboard', 89.99), ('USB-C Hub', 39.99), ('1080p Webcam', 59.99), ('Noise-Cancelling Headphones', 149.99)");
+            }
+            $res = mysqli_query($conn, "SELECT name, price FROM products ORDER BY id");
+            while ($p = mysqli_fetch_assoc($res)) { $products[] = $p; }
+          }
+          ?>
+          <!DOCTYPE html>
+          <html>
+          <head>
+            <title>SecureCart</title>
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <style>
+              body { font-family: Arial, sans-serif; margin: 0; background: #f4f6f8; color: #222; }
+              header { background: #ff9900; color: #fff; padding: 20px 40px; }
+              header h1 { margin: 0; }
+              .status { padding: 10px 40px; font-weight: bold; }
+              .connected { color: #2e7d32; }
+              .disconnected { color: #c62828; }
+              .grid { display: flex; flex-wrap: wrap; gap: 20px; padding: 30px 40px; }
+              .card { background: #fff; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,.1); width: 220px; padding: 20px; }
+              .card h3 { margin: 0 0 10px; font-size: 16px; }
+              .price { color: #b12704; font-size: 20px; font-weight: bold; }
+              .buy { margin-top: 12px; background: #ff9900; border: none; color: #fff; padding: 8px 14px; border-radius: 4px; cursor: pointer; width: 100%; }
+              footer { padding: 20px 40px; color: #888; font-size: 12px; }
+            </style>
+          </head>
+          <body>
+            <header><h1>🛒 SecureCart</h1><div>Your one-stop tech shop</div></header>
+            <div class="status">
+              Database:
+              <?php if ($dbstatus === "CONNECTED"): ?>
+                <span class="connected">CONNECTED</span>
+              <?php else: ?>
+                <span class="disconnected">DISCONNECTED</span>
+              <?php endif; ?>
+            </div>
+            <div class="grid">
+              <?php foreach ($products as $p): ?>
+                <div class="card">
+                  <h3><?php echo htmlspecialchars($p['name']); ?></h3>
+                  <div class="price">$<?php echo htmlspecialchars($p['price']); ?></div>
+                  <button class="buy">Add to Cart</button>
+                </div>
+              <?php endforeach; ?>
+              <?php if (empty($products)): ?>
+                <p>No products available (database not reachable yet).</p>
+              <?php endif; ?>
+            </div>
+            <footer>SecureCart baseline &middot; running on EC2 + RDS MySQL</footer>
+          </body>
+          </html>
+          PHPEOF
+
+          # Simple health endpoint
+          echo "healthy" > /var/www/html/health.html
+          systemctl restart php-fpm
+          systemctl restart httpd
+
+# ---------------------------------------------------------------------------
+# OUTPUTS
+# ---------------------------------------------------------------------------
+Outputs:
+  WebsiteURL:
+    Description: Public URL of the SecureCart application
+    Value: !Sub 'http://${WebServerInstance.PublicIp}'
+
+  WebServerPublicIP:
+    Description: Public IP of the EC2 web server
+    Value: !GetAtt WebServerInstance.PublicIp
+
+  DatabaseEndpoint:
+    Description: RDS MySQL endpoint (publicly accessible - insecure)
+    Value: !GetAtt Database.Endpoint.Address
+
+  VPCId:
+    Description: VPC ID
+    Value: !Ref VPC

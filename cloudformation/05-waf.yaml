@@ -1,0 +1,108 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  SecureCart - Step 5: AWS WAF (WAFv2) for the Application Load Balancer.
+  Creates a REGIONAL Web ACL with AWS managed rule groups (Common,
+  Known Bad Inputs, SQL injection) plus a rate-based rule, and associates
+  it with the ALB exported by the securecart-app stack. Default action is
+  Allow; matching requests are blocked.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: securecart
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues: [production, staging, dev]
+  RateLimit:
+    Type: Number
+    Default: 2000
+    Description: Max requests per 5 minutes per source IP before blocking.
+
+Resources:
+  WebACL:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub '${ProjectName}-waf-${Environment}'
+      Scope: REGIONAL
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${ProjectName}-waf-${Environment}'
+      Rules:
+        # Rate limiting - custom rule, uses Action.
+        - Name: RateLimitPerIP
+          Priority: 0
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref RateLimit
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitPerIP
+
+        # AWS managed rule groups - use OverrideAction (None = keep group actions).
+        - Name: AWSCommonRules
+          Priority: 1
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: AWSCommonRules
+
+        - Name: AWSKnownBadInputs
+          Priority: 2
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesKnownBadInputsRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: AWSKnownBadInputs
+
+        - Name: AWSSQLiRules
+          Priority: 3
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesSQLiRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: AWSSQLiRules
+
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-waf-${Environment}'
+
+  # Associate the Web ACL with the ALB (imported from the app stack).
+  WebACLAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ALBArn'
+      WebACLArn: !GetAtt WebACL.Arn
+
+Outputs:
+  WebACLArn:
+    Description: ARN of the WAF Web ACL
+    Value: !GetAtt WebACL.Arn
+
+  WebACLId:
+    Description: ID of the WAF Web ACL
+    Value: !GetAtt WebACL.Id

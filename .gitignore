@@ -1,0 +1,7 @@
+# Private keys - never commit
+*.pem
+*.ppk
+
+# AWS / local
+.aws/
+*.log
